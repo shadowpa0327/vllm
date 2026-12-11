@@ -609,10 +609,11 @@ def allocate_kv_cache(
     allocate replaces the default zeroed backing allocation: it takes the
     size in bytes and returns a one-byte-per-element tensor.
     """
-    if not kv_cache_config.kv_cache_tensors:
+    gpu_tensors = [t for t in kv_cache_config.kv_cache_tensors if not t.host_resident]
+    if not gpu_tensors:
         return {}
 
-    sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
+    sizes = {tensor.size for tensor in gpu_tensors}
     assert len(sizes) == 1, "KV cache tensors must share one backing allocation."
     raw_size = sizes.pop()
     # Create the wvSplitKrc workspaces before the backing allocation and any capture.
@@ -624,7 +625,7 @@ def allocate_kv_cache(
         buf = _allocate_kv_cache_buffer(raw_size, device)
 
     kv_caches: dict[str, torch.Tensor] = {}
-    for tensor in kv_cache_config.kv_cache_tensors:
+    for tensor in gpu_tensors:
         group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
         if not spec.has_layer_views:
             kv_caches.update((name, buf) for name in tensor.layers)

@@ -25,6 +25,8 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
+    DFlashHiDraftHostManager,
+    DFlashHiDraftManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -37,6 +39,7 @@ from vllm.v1.hisparse.layout import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
+    HiDraftHostPageSpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
@@ -551,9 +554,12 @@ def get_kv_cache_config_from_groups(
             vllm_config, kv_cache_groups, num_blocks, host_budget
         )
 
+    gpu_groups = [g for g in kv_cache_groups if not g.host_resident]
+    host_groups = [g for g in kv_cache_groups if g.host_resident]
+
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-    validate_kv_cache_layout(layout, kv_cache_groups)
-    bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups, layout)
+    validate_kv_cache_layout(layout, gpu_groups)
+    bytes_per_block = _get_kv_cache_bytes_per_block(gpu_groups, layout)
     interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
     size = bytes_per_block * num_blocks
 
@@ -569,7 +575,7 @@ def get_kv_cache_config_from_groups(
     # group 1: | C [ blk 0 | blk 1 | ... ] | D [ blk 0 | blk 1 | ... ] |
 
     kv_cache_tensors = []
-    for group in kv_cache_groups:
+    for group in gpu_groups:
         byte_offset = 0
         for spec, layer_names in _group_layers_by_spec(group).items():
             block_stride = interleaved_block_stride
@@ -598,6 +604,24 @@ def get_kv_cache_config_from_groups(
                 spec.page_size_bytes if layout.is_block_outermost else layer_stride
             )
 
+    hidraft_host_num_blocks: int | None = None
+    for host_group in host_groups:
+        if issubclass(host_group.manager_cls, DFlashHiDraftHostManager):
+            host_spec = next(iter(host_group.kv_cache_specs.values()))
+            assert isinstance(host_spec, HiDraftHostPageSpec)
+            hidraft_host_num_blocks = _compute_hidraft_host_num_blocks(
+                vllm_config, host_spec
+            )
+            kv_cache_tensors.append(
+                KVCacheTensor(
+                    size=hidraft_host_num_blocks * host_spec.page_size_bytes,
+                    layers=host_group.layer_names,
+                    layer_stride=host_spec.page_size_bytes,
+                    block_stride=host_spec.page_size_bytes,
+                    host_resident=True,
+                )
+            )
+
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=kv_cache_tensors,
@@ -605,6 +629,7 @@ def get_kv_cache_config_from_groups(
         prefix_cache_retention_interval=(
             vllm_config.cache_config.prefix_cache_retention_interval
         ),
+        hidraft_host_num_blocks=hidraft_host_num_blocks,
     )
 
 
@@ -1320,6 +1345,9 @@ def _project_kv_cache_groups_to_worker(
     """
     projected_groups: list[KVCacheGroup] = []
     for group in global_kv_cache_groups:
+        if _is_hidraft_host_group(group):
+            projected_groups.append(group)
+            continue
         worker_layer_names = [
             layer_name for layer_name in group.layer_names if layer_name in worker_spec
         ]
@@ -1455,9 +1483,13 @@ def get_kv_cache_configs(
     for projected_groups, layer_configs_one_worker, available_memory_one_worker in zip(
         projected_groups_per_worker, layer_configs, available_memory
     ):
-        assert sum(len(group.layer_names) for group in projected_groups) == len(
-            layer_configs_one_worker
-        ), "Some layers are not assigned to any group."
+        assert sum(
+            len(group.layer_names)
+            for group in projected_groups
+            if not _is_hidraft_host_group(group)
+        ) == len(layer_configs_one_worker), (
+            "Some layers are not assigned to any group."
+        )
         bytes_per_block = _pool_bytes_per_block_from_builder(
             builder, vllm_config, projected_groups
         )
@@ -1572,6 +1604,130 @@ def get_global_kv_cache_groups(
     return get_kv_cache_groups_from_builder(builder, vllm_config, merged_layer_configs)
 
 
+def _is_hidraft_host_group(group: KVCacheGroup) -> bool:
+    return group.host_resident and issubclass(
+        group.manager_cls, DFlashHiDraftHostManager
+    )
+
+
+def _compute_hidraft_host_num_blocks(
+    vllm_config: VllmConfig,
+    host_spec: HiDraftHostPageSpec,
+) -> int:
+    """Deterministically size the pooled host DRAM page store for
+    `DFlashHiDraftHostManager` across all TP ranks."""
+    import psutil
+
+    spec_cfg = vllm_config.speculative_config
+    assert spec_cfg is not None and spec_cfg.hidraft_config is not None
+    hcfg = spec_cfg.hidraft_config
+    page_bytes = host_spec.page_size_bytes
+    max_req_blocks = (
+        cdiv(
+            vllm_config.model_config.max_model_len + vllm_config.num_lookahead_tokens,
+            host_spec.block_size,
+        )
+        + 1  # null_block
+    )
+    if hcfg.host_dram_gib > 0.0:
+        num_blocks = int(hcfg.host_dram_gib * (1 << 30)) // page_bytes
+        if num_blocks < max_req_blocks:
+            raise ValueError(
+                f"HiDraft host_dram_gib={hcfg.host_dram_gib} yields only "
+                f"{num_blocks} 64-token pages, but one max_model_len="
+                f"{vllm_config.model_config.max_model_len} request requires "
+                f"{max_req_blocks} pages ({max_req_blocks * page_bytes / (1 << 30):.2f} GiB)."
+            )
+        return num_blocks
+    # Auto-size deterministically from total host RAM so all TP ranks agree.
+    desired = (
+        vllm_config.scheduler_config.max_num_seqs
+        * cdiv(
+            vllm_config.model_config.max_model_len + vllm_config.num_lookahead_tokens,
+            host_spec.block_size,
+        )
+        + 1
+    )
+    tp_size = max(1, vllm_config.parallel_config.tensor_parallel_size)
+    total_bytes = psutil.virtual_memory().total
+    cap_bytes = min(16 * (1 << 30), max(total_bytes // (4 * tp_size), 1 << 30))
+    cap_blocks = max(max_req_blocks, int(cap_bytes // page_bytes))
+    return max(max_req_blocks, min(desired, cap_blocks))
+
+
+def _maybe_append_hidraft_host_group(
+    vllm_config: VllmConfig,
+    groups: list[KVCacheGroup],
+) -> list[KVCacheGroup]:
+    """Append the `host_resident=True` 64-token page group for DFlash2 HiDraft
+    when `DFlashHiDraftManager` is active."""
+    import torch
+
+    spec_cfg = vllm_config.speculative_config
+    if spec_cfg is None or spec_cfg.hidraft_config is None:
+        return groups
+    hcfg = spec_cfg.hidraft_config
+    if not hcfg.enabled or not hcfg.host_offload:
+        return groups
+    if any(issubclass(g.manager_cls, DFlashHiDraftHostManager) for g in groups):
+        return groups
+    draft_local_groups = [
+        g for g in groups if issubclass(g.manager_cls, DFlashHiDraftManager)
+    ]
+    if not draft_local_groups:
+        return groups
+    draft_specs = [
+        spec
+        for g in draft_local_groups
+        for spec in g.kv_cache_specs.values()
+        if isinstance(spec, AttentionSpec)
+    ]
+    if not draft_specs:
+        return groups
+    s0 = draft_specs[0]
+    host_dtype = (
+        s0.dtype
+        if s0.dtype in (torch.bfloat16, torch.float16)
+        else vllm_config.model_config.dtype
+    )
+    host_spec = HiDraftHostPageSpec(
+        block_size=hcfg.page_size,
+        num_layers=len(draft_specs),
+        num_kv_heads=s0.num_kv_heads,
+        head_size=s0.head_size,
+        dtype=host_dtype,
+    )
+    host_group = KVCacheGroup(
+        kv_cache_specs={"hidraft.host_kv": host_spec},
+        manager_config=DFlashHiDraftHostManager.config(),
+        block_size=host_spec.block_size,
+        host_resident=True,
+        enable_kv_transfer=False,
+    )
+    return [*groups, host_group]
+
+
+def _default_get_kv_cache_groups_with_hidraft(
+    vllm_config: VllmConfig,
+    layer_configs: dict[str, KVCacheLayerConfig],
+) -> list[KVCacheGroup]:
+    if not vllm_config.model_config.supports_kv_cache_grouping:
+        groups = get_kv_cache_groups(vllm_config, layer_configs)
+        return _maybe_append_hidraft_host_group(vllm_config, groups)
+    if vllm_config.attention_config.hisparse_config is not None:
+        raise ValueError(
+            "A model-declared get_kv_cache_groups cannot be combined "
+            "with HiSparse, which owns its own KV cache grouping. "
+            "Remove one of them."
+        )
+    model_cls, _ = vllm_config.model_config.registry.resolve_model_cls(
+        vllm_config.model_config.architectures,
+        vllm_config.model_config,
+    )
+    groups = model_cls.get_kv_cache_groups(vllm_config, layer_configs)
+    return _maybe_append_hidraft_host_group(vllm_config, groups)
+
+
 class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
     """Default grouping and placement, backed by the module-level functions here.
 
@@ -1595,19 +1751,7 @@ class DefaultKVCacheConfigBuilder(KVCacheConfigBuilder):
         A model implementing `SupportsKVCacheGrouping` owns the grouping
         decision; otherwise the default grouping is used.
         """
-        if not vllm_config.model_config.supports_kv_cache_grouping:
-            return get_kv_cache_groups(vllm_config, layer_configs)
-        if vllm_config.attention_config.hisparse_config is not None:
-            raise ValueError(
-                "A model-declared get_kv_cache_groups cannot be combined "
-                "with HiSparse, which owns its own KV cache grouping. "
-                "Remove one of them."
-            )
-        model_cls, _ = vllm_config.model_config.registry.resolve_model_cls(
-            vllm_config.model_config.architectures,
-            vllm_config.model_config,
-        )
-        return model_cls.get_kv_cache_groups(vllm_config, layer_configs)
+        return _default_get_kv_cache_groups_with_hidraft(vllm_config, layer_configs)
 
     def get_kv_cache_config_from_groups(
         self,

@@ -197,6 +197,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.sample_indices.zero_()
         self.sample_pos.zero_()
         self.sample_idx_mapping.fill_(-1)
+        self.idx_mapping.fill_(-1)
         # Capture must not write context K/V.
         self._context_slot_mappings.fill_(PAD_SLOT_ID)
         assert self.query_cudagraph_manager is not None
@@ -375,21 +376,35 @@ class DFlashSpeculator(DraftModelSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> torch.Tensor:
         batch_descriptor = BatchDescriptor(num_tokens=num_tokens)
-        with set_forward_context(
-            attn_metadata,
-            self.vllm_config,
-            num_tokens=num_tokens,
-            cudagraph_runtime_mode=cudagraph_runtime_mode,
-            num_tokens_across_dp=num_tokens_across_dp,
-            slot_mapping=slot_mappings,
-            batch_descriptor=batch_descriptor,
-            is_padding=self.input_buffers.is_padding[:num_tokens],
-        ):
-            last_hidden_states = self.model(
-                input_ids=self.input_buffers.input_ids[:num_tokens],
-                positions=self.input_buffers.positions[:num_tokens],
-                inputs_embeds=None,
+        hidraft_rt = self.hidraft_runtime
+        if hidraft_rt is not None and attn_metadata is not None:
+            num_reqs_padded = num_tokens // self.num_query_per_req
+            hidraft_rt.begin_draft_forward(
+                self.idx_mapping,
+                self.input_buffers.positions,
+                num_reqs=num_reqs_padded,
+                num_query_per_req=self.num_query_per_req,
+                num_reqs_padded=num_reqs_padded,
             )
+        try:
+            with set_forward_context(
+                attn_metadata,
+                self.vllm_config,
+                num_tokens=num_tokens,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
+                num_tokens_across_dp=num_tokens_across_dp,
+                slot_mapping=slot_mappings,
+                batch_descriptor=batch_descriptor,
+                is_padding=self.input_buffers.is_padding[:num_tokens],
+            ):
+                last_hidden_states = self.model(
+                    input_ids=self.input_buffers.input_ids[:num_tokens],
+                    positions=self.input_buffers.positions[:num_tokens],
+                    inputs_embeds=None,
+                )
+        finally:
+            if hidraft_rt is not None and attn_metadata is not None:
+                hidraft_rt.end_draft_forward()
         return last_hidden_states
 
     def _generate_draft(
@@ -446,6 +461,8 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.hidden_states[start:end],
             self.context_positions[start:end],
             context_slots,
+            hidraft_runtime=None if dummy_run else self.hidraft_runtime,
+            context_start_offset=start,
         )
 
     def _store_hidden_states(
@@ -615,6 +632,16 @@ class DFlashSpeculator(DraftModelSpeculator):
                 num_reqs,
             )
 
+        if self.hidraft_runtime is not None:
+            if dummy_run:
+                self.idx_mapping.fill_(-1)
+            else:
+                self.idx_mapping[:num_reqs].copy_(input_batch.idx_mapping[:num_reqs])
+                self.idx_mapping[num_reqs:].fill_(-1)
+            self.hidraft_runtime.on_dflash_prepare_inputs(
+                input_batch, num_rejected, dummy_run=dummy_run
+            )
+
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
@@ -622,6 +649,8 @@ class DFlashSpeculator(DraftModelSpeculator):
                 num_target_tokens, last_hidden_states, aux_hidden_states
             )
             self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            if self.hidraft_runtime is not None and not dummy_run:
+                self.hidraft_runtime.flush_pending_prefill_fetch()
             return self.draft_tokens[:num_reqs]
 
         batch_sync, num_batch_tokens = (
@@ -634,6 +663,10 @@ class DFlashSpeculator(DraftModelSpeculator):
             else (None, num_query_tokens)
         )
         # Every DFlash step has exactly num_query_per_req tokens, so we can use FULL CGs
+        need_eager_for_hidraft_prefill = bool(
+            self.hidraft_runtime is not None
+            and self.hidraft_runtime._pending_prefill_fetch
+        )
         batch_desc, batch_sync = dispatch_cg_and_sync_dp(
             self.query_cudagraph_manager,
             num_reqs,
@@ -641,7 +674,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             uniform_token_count=self.num_query_per_req,
             dp_size=self.dp_size,
             dp_rank=self.dp_rank,
-            need_eager=is_profile,
+            need_eager=is_profile or need_eager_for_hidraft_prefill,
             dp_sync_state=batch_sync,
             parallel_config=self.vllm_config.parallel_config,
         )
@@ -668,6 +701,8 @@ class DFlashSpeculator(DraftModelSpeculator):
                 num_reqs, input_batch.query_start_loc, num_rejected
             )
             self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            if self.hidraft_runtime is not None and not dummy_run:
+                self.hidraft_runtime.flush_pending_prefill_fetch()
 
         is_full_cudagraph = batch_desc.cg_mode == CUDAGraphMode.FULL
         # During FULL cudagraph with a model that supports decode metadata updates,

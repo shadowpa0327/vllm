@@ -46,6 +46,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import get_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashHiDraftManager,
     DFlashSlidingWindowManager,
     FullAttentionManager,
     SlidingWindowManager,
@@ -510,6 +511,10 @@ class Attention(nn.Module, AttentionLayerBase):
         # by bind_kv_cache
         # this variable will not be accessed if use_direct_call is True
         self.kv_cache = torch.tensor([])
+        # Optional HiDraft runtime hooks (attached post-init when HiDraft is active).
+        self.hidraft_scoring_hook: Any = None
+        self.hidraft_join_hook: Any = None
+        self.hidraft_draft_hook: Any = None
 
         # Initialize KV cache quantization attributes
         _init_kv_cache_quant(self, quant_config, prefix)
@@ -561,7 +566,7 @@ class Attention(nn.Module, AttentionLayerBase):
         if output_dtype is None:
             output_dtype = query.dtype
         unquantized_query = None
-        if self.query_quant is not None:
+        if self.query_quant is not None and self.hidraft_draft_hook is None:
             # quantizing with a simple torch operation enables
             # torch.compile to fuse this into previous ops
             # which reduces overheads during decoding.
@@ -766,6 +771,16 @@ class Attention(nn.Module, AttentionLayerBase):
                 and spec_config is not None
                 and spec_config.speculator_config.projects_context_kv
             ):
+                if hidraft_cfg := _get_hidraft_dflash2_config(vllm_config):
+                    # HiDraft retains only `local_window` on GPU; older 64-token
+                    # pages live in `DFlashHiDraftHostManager`'s host pool.
+                    return DFlashHiDraftManager.layer_config(
+                        spec,
+                        sliding_window=hidraft_cfg.local_window,
+                        num_speculative_tokens=vllm_config.num_speculative_tokens,
+                        max_in_flight_steps=vllm_config.max_concurrent_batches,
+                        num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+                    )
                 # The DFlash context-KV writer skips null block-table entries.
                 return DFlashSlidingWindowManager.layer_config(
                     spec,
@@ -786,7 +801,35 @@ class Attention(nn.Module, AttentionLayerBase):
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
             )
+            if self.is_draft_layer and (
+                hidraft_cfg := _get_hidraft_dflash2_config(vllm_config)
+            ):
+                return DFlashHiDraftManager.layer_config(
+                    spec,
+                    sliding_window=hidraft_cfg.local_window,
+                    num_speculative_tokens=vllm_config.num_speculative_tokens,
+                    max_in_flight_steps=vllm_config.max_concurrent_batches,
+                    num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+                )
             return FullAttentionManager.layer_config(spec)
+
+
+def _get_hidraft_dflash2_config(vllm_config: VllmConfig) -> Any:
+    """Return active `HiDraftConfig` when DFlash2 host-offload HiDraft is on."""
+    spec_config = vllm_config.speculative_config
+    if spec_config is None:
+        return None
+    hidraft_cfg = spec_config.hidraft_config
+    if (
+        hidraft_cfg is not None
+        and hidraft_cfg.enabled
+        and hidraft_cfg.host_offload
+        and spec_config.speculator_config.speculator_class.endswith(
+            ".DFlash2Speculator"
+        )
+    ):
+        return hidraft_cfg
+    return None
 
 
 def get_attention_context(
@@ -894,6 +937,12 @@ def unified_attention_with_output(
     layer_name = _resolve_layer_name(layer_name)
     attn_metadata, self, kv_cache, _ = get_attention_context(layer_name)
 
+    draft_hook = getattr(self, "hidraft_draft_hook", None)
+    if draft_hook is not None and draft_hook(
+        self, query, key, value, output, attn_metadata
+    ):
+        return
+
     self.impl.forward(
         self,
         query,
@@ -910,6 +959,14 @@ def unified_attention_with_output(
             else {}
         ),
     )
+
+    scoring_hook = getattr(self, "hidraft_scoring_hook", None)
+    if scoring_hook is not None:
+        scoring_hook(self, query, attn_metadata)
+
+    join_hook = getattr(self, "hidraft_join_hook", None)
+    if join_hook is not None:
+        join_hook()
 
 
 direct_register_custom_op(
