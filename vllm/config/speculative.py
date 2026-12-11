@@ -456,8 +456,12 @@ class HiDraftConfig:
     scoring_layer: int = -1
     """Target full-attention layer index used for scoring (-1 = auto middle layer)."""
     host_offload: bool = True
-    """Keep unselected drafter KV pages in pinned host DRAM (UVA) behind a bounded
-    GPU stage cache; False reads far pages directly from GPU KV cache."""
+    """Keep unselected drafter KV pages in pinned host DRAM (UVA) managed by
+    `DFlashHiDraftHostManager` behind a bounded GPU stage cache; False reads far
+    pages directly from GPU KV cache."""
+    host_dram_gib: float = Field(default=0.0, ge=0.0)
+    """Pinned host DRAM pool size in GiB per TP rank for `DFlashHiDraftHostManager`
+    (0 = auto-size from available RAM, capped at 16 GiB per rank)."""
     async_overlap: bool = True
     """Overlap target middle-layer page scoring and host-DRAM page fetches on a
     dedicated side CUDA stream while remaining target layers execute."""

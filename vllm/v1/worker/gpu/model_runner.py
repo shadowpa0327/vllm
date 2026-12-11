@@ -1359,9 +1359,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.speculator is not None:
                 self.speculator.add_request(req_index, new_req_data)
             if self.hidraft_runtime is not None:
-                self.hidraft_runtime.on_add_request(
-                    req_index, new_req_data.num_computed_tokens
-                )
+                self.hidraft_runtime.on_add_request(req_index)
 
             if self.pooling_runner is not None:
                 assert new_req_data.pooling_params is not None

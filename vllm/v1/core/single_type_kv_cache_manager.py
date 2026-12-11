@@ -1643,6 +1643,116 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         return mask
 
 
+class DFlashHiDraftManager(DFlashSlidingWindowManager):
+    """GPU local-window KV cache manager for DFlash2 HiDraft.
+
+    Retains only the trailing `local_window` tokens (e.g. 512 instead of 2048)
+    plus speculative lookahead on GPU, leaving older blocks unbacked (`null_block`)
+    since `DFlashHiDraftHostManager` holds the full 64-token page history in
+    pinned host DRAM.
+    """
+
+
+class DFlashHiDraftHostManager(FullAttentionManager):
+    """Host-tier pooled 64-token page manager for DFlash2 HiDraft.
+
+    Mirrors `HiSparseHostManager`: owns a private CPU `SharedEventQueueBlockPool`
+    (`medium=MEDIUM_CPU`) so all requests share a bounded host DRAM pool with
+    scheduler admission control and native Automatic Prefix Caching (APC) of
+    64-token drafter KV pages, without consuming any GPU block pool capacity.
+    """
+
+    uses_slot_mapping: ClassVar[bool] = False
+    zeroes_new_blocks: ClassVar[bool] = False
+    supports_fine_grained_hash_lookup: ClassVar[bool] = False
+
+    def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
+        super().__init__(kv_cache_group, **kwargs)
+        self._device_pool: BlockPool = self.block_pool
+
+    @property
+    def records_new_block_ids(self) -> bool:
+        return False
+
+    def take_new_block_ids(self) -> list[int]:
+        self.new_block_ids = []
+        return []
+
+    def take_pending_cow_copies(self) -> list[tuple[KVCacheBlock, KVCacheBlock]]:
+        return []
+
+    def bind_host_pool(self, num_blocks: int) -> None:
+        """Replace the shared GPU pool with a dedicated CPU host block pool."""
+        device_pool = self._device_pool
+        self.block_pool = SharedEventQueueBlockPool(
+            num_gpu_blocks=num_blocks,
+            enable_caching=self.enable_caching
+            and self.prefix_cacheable(self.manager_config),
+            hash_block_size=device_pool.hash_block_size,
+            num_hash_lookahead_tokens=device_pool.num_hash_lookahead_tokens,
+            enable_kv_cache_events=device_pool.enable_kv_cache_events,
+            metrics_collector=(
+                KVCacheMetricsCollector(device_pool.metrics_collector.sample_rate)
+                if device_pool.metrics_collector is not None
+                else None
+            ),
+            medium=MEDIUM_CPU,
+            event_owner=device_pool,
+        )
+        self._null_block = self.block_pool.null_block
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> int:
+        required = super().get_num_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+            prefill_end=prefill_end,
+        )
+        if required > self.block_pool.get_num_free_blocks():
+            return self._device_pool.num_gpu_blocks + 1
+        return 0
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        """Free host blocks directly into the private host pool so they are
+        never returned to the shared GPU block pool."""
+        blocks = super().pop_blocks_for_free(request_id)
+        if blocks:
+            self.block_pool.free_blocks(reversed(blocks))
+        return []
+
+    def cache_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        retention_interval: int | None = None,
+        *,
+        replay_boundaries: Sequence[int],
+    ) -> None:
+        """Hash only complete 64-token host pages (never partial tail blocks,
+        since host pages are shared without CoW)."""
+        SingleTypeKVCacheManager.cache_blocks(
+            self,
+            request,
+            num_tokens,
+            retention_interval=retention_interval,
+            replay_boundaries=replay_boundaries,
+        )
+
+
 class CircularBufferManager(SingleTypeKVCacheManager):
     """Claims the ring's single block per request; prefix caching disabled.
 

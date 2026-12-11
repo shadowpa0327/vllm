@@ -13,6 +13,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
+    DFlashHiDraftHostManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -148,6 +149,10 @@ class KVCacheCoordinator(ABC):
             )
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
+        for manager in self.single_type_managers:
+            if isinstance(manager, DFlashHiDraftHostManager):
+                assert self.kv_cache_config.hidraft_host_num_blocks is not None
+                manager.bind_host_pool(self.kv_cache_config.hidraft_host_num_blocks)
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )

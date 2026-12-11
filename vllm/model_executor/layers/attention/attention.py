@@ -46,6 +46,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import get_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashHiDraftManager,
     DFlashSlidingWindowManager,
     FullAttentionManager,
     SlidingWindowManager,
@@ -770,6 +771,16 @@ class Attention(nn.Module, AttentionLayerBase):
                 and spec_config is not None
                 and spec_config.speculator_config.projects_context_kv
             ):
+                if hidraft_cfg := _get_hidraft_dflash2_config(vllm_config):
+                    # HiDraft retains only `local_window` on GPU; older 64-token
+                    # pages live in `DFlashHiDraftHostManager`'s host pool.
+                    return DFlashHiDraftManager.layer_config(
+                        spec,
+                        sliding_window=hidraft_cfg.local_window,
+                        num_speculative_tokens=vllm_config.num_speculative_tokens,
+                        max_in_flight_steps=vllm_config.max_concurrent_batches,
+                        num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+                    )
                 # The DFlash context-KV writer skips null block-table entries.
                 return DFlashSlidingWindowManager.layer_config(
                     spec,
@@ -790,7 +801,35 @@ class Attention(nn.Module, AttentionLayerBase):
                 dtype=self.kv_cache_torch_dtype,
                 kv_quant_mode=quant_mode,
             )
+            if self.is_draft_layer and (
+                hidraft_cfg := _get_hidraft_dflash2_config(vllm_config)
+            ):
+                return DFlashHiDraftManager.layer_config(
+                    spec,
+                    sliding_window=hidraft_cfg.local_window,
+                    num_speculative_tokens=vllm_config.num_speculative_tokens,
+                    max_in_flight_steps=vllm_config.max_concurrent_batches,
+                    num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+                )
             return FullAttentionManager.layer_config(spec)
+
+
+def _get_hidraft_dflash2_config(vllm_config: VllmConfig) -> Any:
+    """Return active `HiDraftConfig` when DFlash2 host-offload HiDraft is on."""
+    spec_config = vllm_config.speculative_config
+    if spec_config is None:
+        return None
+    hidraft_cfg = spec_config.hidraft_config
+    if (
+        hidraft_cfg is not None
+        and hidraft_cfg.enabled
+        and hidraft_cfg.host_offload
+        and spec_config.speculator_config.speculator_class.endswith(
+            ".DFlash2Speculator"
+        )
+    ):
+        return hidraft_cfg
+    return None
 
 
 def get_attention_context(

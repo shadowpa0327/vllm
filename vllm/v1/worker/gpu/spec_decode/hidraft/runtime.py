@@ -9,17 +9,16 @@ Coordinates:
      K1 (block-table-native page attention mass scan), optional TP reduction,
      K2 (top-K far page selection), and K3 (LRU stage plan + persistent UVA
      host-to-GPU page gather) overlapped with target layers `L_score+1 .. L-1`.
-  3. Draft context K/V write-through to the pinned host-DRAM page store
-     (`on_dflash_context_kv` / `on_ar_draft_kv`) so every committed token's draft
-     K/V is retained off-GPU even when vLLM's sliding-window manager frees GPU
-     blocks outside the window.
+  3. Draft context K/V write-through to the pooled pinned host-DRAM page store
+     (`on_dflash_context_kv`), indexed by `DFlashHiDraftHostManager`'s host
+     block table so every committed 64-token page is retained off-GPU and
+     natively participates in Automatic Prefix Caching (APC).
   4. Draft attention interception (`on_draft_attention`) invoking K4
      (`draft_attend_hidraft`) over `[far pages + delta Re-RoPE][local window][block]`.
 """
 
 from __future__ import annotations
 
-import logging
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -33,6 +32,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import AttentionType
+from vllm.v1.core.single_type_kv_cache_manager import DFlashHiDraftHostManager
 from vllm.v1.worker.gpu.spec_decode.hidraft.kernels import (
     PAGE_SIZE,
     ScanWorkspace,
@@ -359,6 +359,11 @@ class HiDraftRuntime:
         self.host_offload = bool(hidraft_config.host_offload)
         self.async_overlap = bool(hidraft_config.async_overlap)
         self.tp_pick_scope = hidraft_config.tp_pick_scope
+        # When host_offload is enabled, DFlashHiDraftManager retains only
+        # `local_window` tokens on GPU, so far-page staging must activate as
+        # soon as committed length exceeds `local_window` (for local_window <
+        # n <= budget, K2 selects all far pages with delta=0 for exact context).
+        self.trigger_len = self.local_window if self.host_offload else self.budget
 
         # For full-attention drafters (no native sliding window), allow all
         # selected far pages + local window + draft block to be visible.
@@ -437,10 +442,23 @@ class HiDraftRuntime:
         rg = scan_rows(self.nq, self.hq_t, self.kvh_t)
         self.scan_ws = ScanWorkspace.alloc_for(R, self.kvh_t, rg, self.pmax, device)
 
-        # ---- 5. Two-tier Host DRAM store & bounded GPU Stage Cache ----
+        # ---- 5. Two-tier pooled Host DRAM store & bounded GPU Stage Cache ----
+        self.host_kv_group_id: int | None = self._find_hidraft_host_kv_group_id()
+        self.host_block_table: torch.Tensor | None = None
         self.store: DramPageStore | None = None
         self.stage_cache: GpuStageCache | None = None
         if self.host_offload:
+            if (
+                self.host_kv_group_id is None
+                or kv_cache_config.hidraft_host_num_blocks is None
+            ):
+                raise RuntimeError(
+                    "HiDraft host_offload=True requires a DFlashHiDraftHostManager "
+                    "host-resident KV cache group."
+                )
+            self.host_block_table = self.block_tables.block_tables[
+                self.host_kv_group_id
+            ].gpu
             num_stage_slots = (
                 int(hidraft_config.gpu_stage_slots)
                 if hidraft_config.gpu_stage_slots > 0
@@ -457,8 +475,7 @@ class HiDraftRuntime:
                 dtype=self.draft_dtype,
             )
             self.store = DramPageStore(
-                R,
-                self.pmax,
+                kv_cache_config.hidraft_host_num_blocks,
                 self.L_d,
                 self.kvh_d,
                 self.d_d,
@@ -486,7 +503,6 @@ class HiDraftRuntime:
 
         self._draft_active: bool = False
         self._draft_num_reqs: int = 0
-        self._draft_causal_override: bool | None = None
 
         self.counts = torch.zeros(4, dtype=torch.int64, device=device)
         # [0: draft_rows, 1: draft_rows_with_far, 2: target_picks, 3: target_rounds]
@@ -540,9 +556,17 @@ class HiDraftRuntime:
             f"HiDraft layer {layer_name!r} not found in kv_cache_config groups."
         )
 
+    def _find_hidraft_host_kv_group_id(self) -> int | None:
+        for gid, grp in enumerate(self.kv_cache_config.kv_cache_groups):
+            if grp.host_resident and issubclass(
+                grp.manager_cls, DFlashHiDraftHostManager
+            ):
+                return gid
+        return None
+
     # ---- Request lifecycle hooks ----
 
-    def on_add_request(self, req_index: int, num_computed_tokens: int = 0) -> None:
+    def on_add_request(self, req_index: int) -> None:
         self.far_n[req_index] = 0
         self.far_tok[req_index] = 0
         self.far_page[req_index].fill_(-1)
@@ -551,13 +575,9 @@ class HiDraftRuntime:
         self.prev_n[req_index] = -1
         self.prev_qlen[req_index] = 0
         self.tick[req_index] = 0
-        # If APC cached a prefix on target GPU blocks, Phase 1 per-slot host store
-        # has no draft KV for positions < num_computed_tokens; guard selection!
-        self.min_pos[req_index] = int(num_computed_tokens) if self.host_offload else 0
+        self.min_pos[req_index] = 0
         if self.stage_cache is not None:
             self.stage_cache.reset_slot(req_index)
-        if self.store is not None:
-            self.store.reset_slot(req_index)
 
     def on_remove_request(self, req_index: int) -> None:
         self.far_n[req_index] = 0
@@ -642,7 +662,7 @@ class HiDraftRuntime:
                 fetch_now,
                 self.tick,
                 num_reqs=bs,
-                budget=self.budget,
+                budget=self.trigger_len,
                 local_window=self.local_window,
                 refresh_interval=self.refresh_interval,
                 is_prefilling=is_pref,
@@ -712,9 +732,14 @@ class HiDraftRuntime:
             )
             if record_stamps and self.stamps is not None:
                 self.stamps.record(4)
-            if self.store is not None and self.stage_cache is not None:
+            if (
+                self.store is not None
+                and self.stage_cache is not None
+                and self.host_block_table is not None
+            ):
                 self.store.fetch(
                     self.stage_cache,
+                    self.host_block_table,
                     idx_map,
                     self.far_n,
                     self.far_page,
@@ -995,15 +1020,18 @@ class HiDraftRuntime:
         context_positions: torch.Tensor,
         start_offset: int = 0,
     ) -> None:
-        """Write-through ALL committed DFlash/DSpark context K/V tokens to the
-        pinned host-DRAM page store (including tokens outside SWA's GPU window)."""
-        if self.store is None:
+        """Write-through ALL committed DFlash2 context K/V tokens to the
+        pooled pinned host-DRAM page store via `DFlashHiDraftHostManager`'s
+        host block table (including tokens outside the GPU local window)."""
+        if self.store is None or self.host_block_table is None:
             return
         ntok = int(all_k.shape[1])
         if ntok == 0:
             return
         req_slots = self.ctx_req_slots[start_offset : start_offset + ntok]
-        self.store.write_all_layers(all_k, all_v, context_positions, req_slots)
+        self.store.write_all_layers(
+            all_k, all_v, context_positions, req_slots, self.host_block_table
+        )
 
     def flush_pending_prefill_fetch(self) -> None:
         """After prefill/chunked-prefill context KV is written to Host DRAM,
@@ -1011,7 +1039,11 @@ class HiDraftRuntime:
         if not self._pending_prefill_fetch:
             return
         self._pending_prefill_fetch = False
-        if self.store is None or self.stage_cache is None:
+        if (
+            self.store is None
+            or self.stage_cache is None
+            or self.host_block_table is None
+        ):
             return
         ib = self._target_batch
         bs = self._target_num_reqs
@@ -1021,6 +1053,7 @@ class HiDraftRuntime:
         pref_act = (self.act[:bs] != 0) & (self.is_prefilling_gpu[:bs] != 0)
         self.store.fetch(
             self.stage_cache,
+            self.host_block_table,
             ib.idx_mapping[:bs],
             self.far_n,
             self.far_page,
@@ -1039,7 +1072,6 @@ class HiDraftRuntime:
         *,
         num_reqs_padded: int | None = None,
         dummy_run: bool = False,
-        causal_override: bool | None = None,
     ) -> None:
         """Publish active draft batch metadata before running the draft model."""
         n_pad = num_reqs if num_reqs_padded is None else num_reqs_padded
@@ -1049,7 +1081,6 @@ class HiDraftRuntime:
             return
         self._draft_active = True
         self._draft_num_reqs = n_pad
-        self._draft_causal_override = causal_override
         self.draft_idx_mapping[:num_reqs].copy_(idx_mapping[:num_reqs])
         if n_pad > num_reqs:
             self.draft_idx_mapping[num_reqs:n_pad].fill_(-1)
@@ -1062,7 +1093,6 @@ class HiDraftRuntime:
     def end_draft_forward(self) -> None:
         self._draft_active = False
         self._draft_num_reqs = 0
-        self._draft_causal_override = None
 
     def on_draft_attention(
         self,
@@ -1084,9 +1114,6 @@ class HiDraftRuntime:
         if layer_idx is None:
             return False
 
-        # For AR drafters (e.g., EAGLE / MTP) where context K/V is written per
-        # layer rather than via DFlash's precompute_and_store_context_kv, also
-        # mirror K/V into Host DRAM here if not already mirrored.
         draft_gid = self.draft_kv_group_ids[layer_idx]
         draft_blk_sz = self.draft_block_sizes[layer_idx]
         draft_bt = self.block_tables.block_tables[draft_gid].gpu
@@ -1105,11 +1132,7 @@ class HiDraftRuntime:
             stage_k = stage_v = None
             far_slot = None
 
-        causal = (
-            self._draft_causal_override
-            if self._draft_causal_override is not None
-            else self.draft_layer_causal[layer_idx]
-        )
+        causal = self.draft_layer_causal[layer_idx]
         sinks = getattr(layer.impl, "sinks", None)
         is_fp8_draft_kv = layer.kv_cache_dtype.startswith("fp8")
         k_scale = layer._k_scale if is_fp8_draft_kv else None
@@ -1157,7 +1180,7 @@ class HiDraftRuntime:
             self.counts[0] += bs
             idx_live = self.draft_idx_mapping[:bs].clamp(min=0)
             has_far = (self.far_n.index_select(0, idx_live) > 0) & (
-                self.draft_n_ctx[:bs] > self.attn_window
+                self.draft_n_ctx[:bs] > self.trigger_len
             )
             self.counts[1] += has_far.to(torch.int64).sum()
         return True
@@ -1202,8 +1225,6 @@ class HiDraftRuntime:
             self.join_layer.hidraft_join_hook = None
         for _, attn_layer in self.draft_layers:
             attn_layer.hidraft_draft_hook = None
-        if self.store is not None:
-            self.store.close()
 
 
 def maybe_create_hidraft_runtime(
@@ -1215,8 +1236,8 @@ def maybe_create_hidraft_runtime(
     input_buffers: InputBuffers | None = None,
 ) -> HiDraftRuntime | None:
     """Instantiate `HiDraftRuntime` when `speculative_config.hidraft_config` is
-    enabled and the speculator uses a draft model."""
-    from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+    enabled and the speculator is DFlash2."""
+    from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
     spec_cfg = vllm_config.speculative_config
     if spec_cfg is None:
@@ -1224,10 +1245,10 @@ def maybe_create_hidraft_runtime(
     hidraft_cfg = spec_cfg.hidraft_config
     if hidraft_cfg is None or not hidraft_cfg.enabled:
         return None
-    if not isinstance(speculator, DraftModelSpeculator):
+    if not isinstance(speculator, DFlash2Speculator):
         raise ValueError(
-            "HiDraft requires a draft-model speculator (dflash, dspark, eagle, "
-            f"eagle3, mtp, draft_model), got {type(speculator).__name__}."
+            "HiDraft currently supports DFlash2Speculator only, "
+            f"got {type(speculator).__name__}."
         )
     return HiDraftRuntime(
         vllm_config=vllm_config,

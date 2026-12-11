@@ -401,28 +401,14 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self._prepare_eplb_forward(num_reqs)
 
         idx_mapping = self.idx_mapping[:num_reqs]
-        hidraft_rt = self.hidraft_runtime
-        if hidraft_rt is not None and attn_metadata is not None:
-            hidraft_rt.begin_draft_forward(
-                self.idx_mapping,
-                self.input_buffers.positions,
-                num_reqs=num_reqs,
-                num_query_per_req=1,
-                num_reqs_padded=num_tokens_padded,
-                causal_override=False,
-            )
-        try:
-            # Run the draft model forward pass.
-            last_hidden_states, hidden_states = self._run_model(
-                num_tokens_padded,
-                attn_metadata,
-                slot_mappings,
-                num_tokens_across_dp,
-                cudagraph_runtime_mode,
-            )
-        finally:
-            if hidraft_rt is not None and attn_metadata is not None:
-                hidraft_rt.end_draft_forward()
+        # Run the draft model forward pass.
+        last_hidden_states, hidden_states = self._run_model(
+            num_tokens_padded,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp,
+            cudagraph_runtime_mode,
+        )
 
         # Sample the draft tokens.
         sample_hidden_states = last_hidden_states[:num_reqs]

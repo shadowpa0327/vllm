@@ -587,6 +587,36 @@ class HiSparseHotPageSpec(HiSparsePageSpec):
 
 
 @dataclass(frozen=True, kw_only=True)
+class HiDraftHostPageSpec(KVCacheSpec):
+    """Host-resident 64-token drafter KV pages for DFlash2 HiDraft.
+
+    Each block stores one 64-token page across all `num_layers` draft layers
+    in `[num_layers, 2, block_size, num_kv_heads, head_size]` layout inside
+    pinned UVA host DRAM managed by `DFlashHiDraftHostManager`.
+    """
+
+    num_layers: int
+    num_kv_heads: int
+    head_size: int
+    dtype: torch.dtype
+
+    @property
+    def page_size_bytes(self) -> int:
+        return (
+            self.num_layers
+            * 2
+            * self.block_size
+            * self.num_kv_heads
+            * self.head_size
+            * get_dtype_size(self.dtype)
+        )
+
+    @property
+    def has_layer_views(self) -> bool:
+        return False
+
+
+@dataclass(frozen=True, kw_only=True)
 class AttentionSpec(KVCacheSpec):
     dcp_sharded: bool = True
     max_tp_shards: int | None = None
@@ -973,6 +1003,9 @@ class KVCacheConfig:
     hisparse_host_num_blocks: int | None = None
     """Capacity of the dedicated HiSparse host-block manager, when enabled."""
 
+    hidraft_host_num_blocks: int | None = None
+    """Capacity of the dedicated DFlash2 HiDraft host-block manager, when enabled."""
+
     hisparse_host_block_stride: int | None = None
     """Physical bytes between consecutive HiSparse host blocks."""
 
@@ -1070,8 +1103,13 @@ class KVCacheConfig:
         """Number of blocks in pool `pool_id`, null block included."""
         if pool_id == 0:
             return self.num_blocks
-        assert self.hisparse_host_num_blocks is not None
-        return self.hisparse_host_num_blocks
+        host_blocks = (
+            self.hisparse_host_num_blocks
+            if self.hisparse_host_num_blocks is not None
+            else self.hidraft_host_num_blocks
+        )
+        assert host_blocks is not None
+        return host_blocks
 
     def num_blocks_per_group(self, pool0_num_blocks: int) -> tuple[int, ...]:
         """Blocks addressable by each cache group: its pool's size, with pool 0

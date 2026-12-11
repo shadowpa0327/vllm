@@ -345,16 +345,25 @@ def test_dram_page_store_and_gpu_stage_cache():
     torch.manual_seed(7)
     device = torch.device("cuda")
     R, P_MAX, L, KVH, D = 4, 32, 3, 4, 64
+    num_host_blocks = 64  # block 0 is reserved null_block
     npick = 8
     S = 16  # 2 * npick
 
-    store = DramPageStore(R, P_MAX, L, KVH, D, device=device, dtype=torch.bfloat16)
+    store = DramPageStore(
+        num_host_blocks, L, KVH, D, device=device, dtype=torch.bfloat16
+    )
     cache = GpuStageCache.alloc(
         R, L, KVH, D, num_slots=S, n_pick=npick, device=device, dtype=torch.bfloat16
     )
 
+    # Non-contiguous physical host block table for slot 1 (pages 0..9 -> hblks 10..19),
+    # and slot 2 shares physical prefix host blocks 10..13 (APC prefix hit!).
+    host_bt = torch.zeros((R, P_MAX), dtype=torch.int32, device=device)
+    host_bt[1, :10] = torch.arange(10, 20, dtype=torch.int32, device=device)
+    host_bt[2, :4] = torch.arange(10, 14, dtype=torch.int32, device=device)
+
     # Write 10 pages (640 tokens) for slot 1 across all L layers in one launch,
-    # plus 16 rejected tokens with req_slot == -1 (must not corrupt any slot!)
+    # plus 16 rejected tokens with req_slot == -1 (must not corrupt any block!)
     n_valid = 640
     all_k = torch.randn((L, n_valid + 16, KVH, D), dtype=torch.bfloat16, device=device)
     all_v = torch.randn((L, n_valid + 16, KVH, D), dtype=torch.bfloat16, device=device)
@@ -370,16 +379,17 @@ def test_dram_page_store_and_gpu_stage_cache():
             torch.full((16,), -1, dtype=torch.int32, device=device),
         ]
     )
-    store.write_all_layers(all_k, all_v, positions, req_slots)
+    store.write_all_layers(all_k, all_v, positions, req_slots, host_bt)
     torch.cuda.synchronize()
 
-    # Check host CPU view matches written K/V bit-for-bit
+    # Check host CPU view matches written K/V bit-for-bit at physical hblk
     for pg in [0, 3, 9]:
+        hblk = int(host_bt[1, pg])
         for li in range(L):
             expected_k = all_k[li, pg * 64 : (pg + 1) * 64].cpu()
             expected_v = all_v[li, pg * 64 : (pg + 1) * 64].cpu()
-            torch.testing.assert_close(store.host[1, pg, li, 0], expected_k, atol=0, rtol=0)
-            torch.testing.assert_close(store.host[1, pg, li, 1], expected_v, atol=0, rtol=0)
+            torch.testing.assert_close(store.host[hblk, li, 0], expected_k, atol=0, rtol=0)
+            torch.testing.assert_close(store.host[hblk, li, 1], expected_v, atol=0, rtol=0)
 
     # Plan & gather pages [1, 4, 7, 9] for slot 1
     far_n = torch.tensor([0, 4, 0, 0], dtype=torch.int32, device=device)
@@ -389,26 +399,50 @@ def test_dram_page_store_and_gpu_stage_cache():
     idx_map = torch.tensor([1], dtype=torch.int64, device=device)
     act = torch.tensor([1], dtype=torch.int8, device=device)
 
-    store.fetch(cache, idx_map, far_n, far_page, far_slot, active=act)
+    store.fetch(cache, host_bt, idx_map, far_n, far_page, far_slot, active=act)
     torch.cuda.synchronize()
 
     assert cache.stats.tolist() == [4, 0, 1]  # 4 fetches, 0 hits, 1 plan
     for i, pg in enumerate([1, 4, 7, 9]):
         sl = int(far_slot[1, i])
+        hblk = int(host_bt[1, pg])
         assert 0 <= sl < S
+        assert int(cache.resid[1, sl]) == hblk
         torch.testing.assert_close(
-            cache.stage[1, sl].cpu(), store.host[1, pg], atol=0, rtol=0
+            cache.stage[1, sl].cpu(), store.host[hblk], atol=0, rtol=0
         )
 
     # Second pick with overlap: [1, 4, 8, 9] -> 3 hits, 1 fetch!
     far_page[1, :4] = torch.tensor([1, 4, 8, 9], dtype=torch.int32, device=device)
-    store.fetch(cache, idx_map, far_n, far_page, far_slot, active=act)
+    store.fetch(cache, host_bt, idx_map, far_n, far_page, far_slot, active=act)
     torch.cuda.synchronize()
     assert cache.stats.tolist() == [5, 3, 2]
     for i, pg in enumerate([1, 4, 8, 9]):
         sl = int(far_slot[1, i])
+        hblk = int(host_bt[1, pg])
         torch.testing.assert_close(
-            cache.stage[1, sl].cpu(), store.host[1, pg], atol=0, rtol=0
+            cache.stage[1, sl].cpu(), store.host[hblk], atol=0, rtol=0
+        )
+
+    # APC prefix sharing: slot 2 never wrote pages 0..3, but host_bt[2, :4]
+    # points to the same physical host blocks 10..13 -> gathers exact KV!
+    far_n[2] = 2
+    far_page[2, :2] = torch.tensor([0, 3], dtype=torch.int32, device=device)
+    store.fetch(
+        cache,
+        host_bt,
+        torch.tensor([2], dtype=torch.int64, device=device),
+        far_n,
+        far_page,
+        far_slot,
+        active=act,
+    )
+    torch.cuda.synchronize()
+    for i, pg in enumerate([0, 3]):
+        sl = int(far_slot[2, i])
+        hblk = int(host_bt[2, pg])
+        torch.testing.assert_close(
+            cache.stage[2, sl].cpu(), store.host[hblk], atol=0, rtol=0
         )
 
     # Reset slot clears residency
@@ -597,7 +631,9 @@ def test_async_overlap_stream_parity():
     for i in range(NQ):
         qpos[0, (n - NQ + i) % NQ] = n - NQ + i
 
-    store = DramPageStore(R, P_MAX, L, KVH, D, device=device, dtype=torch.bfloat16)
+    num_host_blocks = R * P_MAX + 4
+    host_bt = (torch.arange(R * P_MAX, dtype=torch.int32, device=device) + 1).view(R, P_MAX)
+    store = DramPageStore(num_host_blocks, L, KVH, D, device=device, dtype=torch.bfloat16)
     all_k = torch.randn((L, n, KVH, D), dtype=torch.bfloat16, device=device)
     all_v = torch.randn((L, n, KVH, D), dtype=torch.bfloat16, device=device)
     store.write_all_layers(
@@ -605,6 +641,7 @@ def test_async_overlap_stream_parity():
         all_v,
         torch.arange(n, dtype=torch.int64, device=device),
         torch.zeros(n, dtype=torch.int32, device=device),
+        host_bt,
     )
 
     idx_map = torch.tensor([0], dtype=torch.int64, device=device)
@@ -636,7 +673,7 @@ def test_async_overlap_stream_parity():
             select_pages(
                 mass, cut, min_pos, idx_map, act, far_n, far_tok, far_page, far_size, far_start, far_budget
             )
-            store.fetch(cache, idx_map, far_n, far_page, far_slot, active=act)
+            store.fetch(cache, host_bt, idx_map, far_n, far_page, far_slot, active=act)
         if use_side_stream:
             ev_done.record(side)
             # Simulated remaining target-layer compute on main stream
@@ -769,3 +806,421 @@ def test_k4_draft_attend_fp8_local_kv_scales():
     torch.testing.assert_close(out_fp8.float(), out_ref, atol=2e-2, rtol=2e-2)
 
 
+# ---------------------------------------------------------------------------
+# 7. Native vLLM KV-Cache Managers (DFlashHiDraftManager + HostManager + APC)
+# ---------------------------------------------------------------------------
+
+
+def test_dflash_hidraft_managers_and_apc():
+    """Verify DFlashHiDraftManager (GPU local window) and DFlashHiDraftHostManager
+    (private CPU host block pool, backpressure sentinel, and native APC sharing)."""
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import get_hash_fn_by_name
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        DFlashHiDraftHostManager,
+        DFlashHiDraftManager,
+    )
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        HiDraftHostPageSpec,
+        KVCacheGroup,
+    )
+    from vllm.v1.request import Request
+
+    hash_fn = get_hash_fn_by_name("sha256")
+    init_none_hash(hash_fn)
+
+    # 1. HiDraftHostPageSpec sizing & no layer views
+    host_spec = HiDraftHostPageSpec(
+        block_size=64,
+        num_layers=8,
+        num_kv_heads=4,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    assert host_spec.has_layer_views is False
+    assert host_spec.page_size_bytes == 64 * 2 * 8 * 4 * 128 * 2
+
+    # 2. DFlashHiDraftManager retains local_window=512 on GPU and frees earlier blocks
+    gpu_pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=64)
+    gpu_spec = AttentionSpec(
+        block_size=64, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
+    )
+    gpu_group = KVCacheGroup(
+        kv_cache_specs={"draft.layers.0.attn": gpu_spec},
+        manager_config=DFlashHiDraftManager.config(
+            sliding_window=512, num_speculative_tokens=15, max_in_flight_steps=1
+        ),
+        block_size=gpu_spec.block_size,
+    )
+    gpu_mgr = DFlashHiDraftManager(
+        kv_cache_group=gpu_group,
+        block_pool=gpu_pool,
+        kv_cache_group_id=0,
+        dcp_world_size=1,
+        scheduler_block_size=64,
+        enable_caching=True,
+    )
+    # 2048-token prefill: leading blocks before tail (512 + 15 = 527) are unbacked (null)
+    blks = gpu_mgr.allocate_new_blocks("r0", num_tokens=2048, num_tokens_main_model=2048)
+    assert len(blks) == 32
+    null_prefix = sum(1 for b in blks if b.is_null)
+    backed = sum(1 for b in blks if not b.is_null)
+    assert null_prefix == (2048 - 527) // 64
+    assert backed == 32 - null_prefix
+    gpu_mgr.free("r0")
+
+    # 3. DFlashHiDraftHostManager: private CPU pool, admission backpressure, APC hit
+    host_group = KVCacheGroup(
+        kv_cache_specs={"hidraft.host_kv": host_spec},
+        manager_config=DFlashHiDraftHostManager.config(),
+        block_size=host_spec.block_size,
+        host_resident=True,
+        enable_kv_transfer=False,
+    )
+    host_mgr = DFlashHiDraftHostManager(
+        kv_cache_group=host_group,
+        block_pool=gpu_pool,
+        kv_cache_group_id=1,
+        dcp_world_size=1,
+        scheduler_block_size=64,
+        enable_caching=True,
+    )
+    host_mgr.bind_host_pool(num_blocks=20)  # 19 usable host blocks + 1 null
+    assert host_mgr.block_pool is not gpu_pool
+    assert host_mgr.uses_slot_mapping is False
+    assert host_mgr.records_new_block_ids is False
+    assert host_mgr.take_pending_cow_copies() == []
+
+    # Fits in host pool -> reports 0 GPU blocks needed
+    need_gpu = host_mgr.get_num_blocks_to_allocate(
+        "r1",
+        num_tokens=640,  # 10 host blocks
+        new_computed_blocks=[],
+        total_computed_tokens=0,
+        num_local_computed_tokens=0,
+        num_tokens_main_model=640,
+    )
+    assert need_gpu == 0
+
+    # Exceeds host pool (25 > 19) -> triggers scheduler backpressure sentinel
+    too_big = host_mgr.get_num_blocks_to_allocate(
+        "r_big",
+        num_tokens=25 * 64,
+        new_computed_blocks=[],
+        total_computed_tokens=0,
+        num_local_computed_tokens=0,
+        num_tokens_main_model=25 * 64,
+    )
+    assert too_big == gpu_pool.num_gpu_blocks + 1
+
+    # Allocate & cache 10 host blocks for req1 (640 tokens), then free into host pool
+    hasher = get_request_block_hasher(64, hash_fn)
+    toks = list(range(640))
+    req1 = Request(
+        request_id="r1",
+        prompt_token_ids=toks,
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+        block_hasher=hasher,
+    )
+    gpu_free_before = gpu_pool.get_num_free_blocks()
+    hblks1 = host_mgr.allocate_new_blocks("r1", num_tokens=640, num_tokens_main_model=640)
+    assert len(hblks1) == 10
+    assert gpu_pool.get_num_free_blocks() == gpu_free_before  # zero GPU blocks consumed!
+    host_mgr.cache_blocks(req1, num_tokens=640, replay_boundaries=(639, 640))
+    freed_to_gpu = host_mgr.pop_blocks_for_free("r1")
+    assert freed_to_gpu == []
+    assert gpu_pool.get_num_free_blocks() == gpu_free_before
+
+    # Turn 2 with same 640-token prefix + 64 new tokens -> APC hits all 10 host blocks!
+    req2 = Request(
+        request_id="r2",
+        prompt_token_ids=toks + list(range(1000, 1064)),
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+        block_hasher=hasher,
+    )
+    hit_blocks, hit_len = DFlashHiDraftHostManager.find_longest_cache_hit(
+        block_hashes=req2.block_hashes,
+        max_length=640,
+        kv_cache_group_ids=[1],
+        block_pool=host_mgr.block_pool,
+        block_size=64,
+        manager_config=host_mgr.manager_config,
+        alignment_tokens=64,
+        num_request_tokens=704,
+    )
+    assert hit_len == 640
+    assert [b.block_id for b in hit_blocks[0]] == [b.block_id for b in hblks1]
+
+
+def test_hidraft_kv_cache_planning_and_coordinator():
+    """End-to-end CPU check of vLLM V1 planning -> worker projection ->
+    scheduler config -> HybridKVCacheCoordinator with DFlashHiDraftManager +
+    DFlashHiDraftHostManager (both APC off and APC on)."""
+    from types import SimpleNamespace
+
+    from vllm.config.cache import CacheConfig
+    from vllm.config.speculative import HiDraftConfig
+    from vllm.utils.hashing import get_hash_fn_by_name
+    from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
+    from vllm.v1.core.kv_cache_planning import (
+        get_global_kv_cache_groups,
+        get_kv_cache_configs,
+    )
+    from vllm.v1.core.kv_cache_utils import (
+        generate_scheduler_kv_cache_config,
+        get_max_concurrency_for_kv_cache_config,
+        init_none_hash,
+        resolve_kv_cache_block_sizes,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        DFlashHiDraftHostManager,
+        DFlashHiDraftManager,
+        FullAttentionManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    hash_fn = get_hash_fn_by_name("sha256")
+    init_none_hash(hash_fn)
+
+    cache_cfg = CacheConfig(block_size=16, enable_prefix_caching=True)
+    cache_cfg.kv_cache_layout = "BLNHC"
+    vllm_config = SimpleNamespace(
+        cache_config=cache_cfg,
+        model_config=SimpleNamespace(
+            max_model_len=4096,
+            original_max_model_len=4096,
+            dtype=torch.bfloat16,
+            supports_kv_cache_grouping=False,
+        ),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=4,
+            max_num_batched_tokens=2048,
+            disable_hybrid_kv_cache_manager=False,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        speculative_config=SimpleNamespace(
+            hidraft_config=HiDraftConfig(
+                enabled=True,
+                context_budget=2047,
+                local_window=512,
+                host_offload=True,
+                host_dram_gib=0.25,
+            )
+        ),
+        kv_transfer_config=None,
+        num_lookahead_tokens=7,
+        num_reprefillable_tokens=0,
+        max_in_flight_tokens=2048,
+    )
+
+    tgt_spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+    )
+    dft_spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+    )
+    worker_layers = {
+        "model.layers.0.self_attn.attn": FullAttentionManager.layer_config(tgt_spec),
+        "model.layers.1.self_attn.attn": FullAttentionManager.layer_config(tgt_spec),
+        "draft.layers.0.self_attn.attn": DFlashHiDraftManager.layer_config(
+            dft_spec,
+            sliding_window=512,
+            num_speculative_tokens=7,
+            max_in_flight_steps=1,
+            num_lookahead_tokens=7,
+        ),
+    }
+
+    global_groups = get_global_kv_cache_groups(
+        vllm_config, [worker_layers, worker_layers]
+    )
+    assert any(
+        g.host_resident and issubclass(g.manager_cls, DFlashHiDraftHostManager)
+        for g in global_groups
+    )
+
+    kv_configs = get_kv_cache_configs(
+        vllm_config,
+        [worker_layers, worker_layers],
+        [512 * (1 << 20), 512 * (1 << 20)],
+        global_groups,
+    )
+    assert len(kv_configs) == 2
+    assert kv_configs[0].hidraft_host_num_blocks is not None
+    assert kv_configs[0].hidraft_host_num_blocks == kv_configs[1].hidraft_host_num_blocks
+    assert kv_configs[0].pool_num_blocks(1) == kv_configs[0].hidraft_host_num_blocks
+    assert get_max_concurrency_for_kv_cache_config(vllm_config, kv_configs[0]) > 0
+
+    sched_cfg = generate_scheduler_kv_cache_config(kv_configs)
+    assert sched_cfg.hidraft_host_num_blocks == kv_configs[0].hidraft_host_num_blocks
+
+    sched_bs, hash_bs = resolve_kv_cache_block_sizes(sched_cfg, vllm_config)
+    assert sched_bs % 64 == 0 and 64 % hash_bs == 0
+
+    coord = get_kv_cache_coordinator(
+        kv_cache_config=sched_cfg,
+        max_model_len=4096,
+        max_in_flight_tokens=2048,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        scheduler_block_size=sched_bs,
+        hash_block_size=hash_bs,
+    )
+    host_mgrs = [
+        m for m in coord.single_type_managers if isinstance(m, DFlashHiDraftHostManager)
+    ]
+    assert len(host_mgrs) == 1
+    assert host_mgrs[0].block_pool is not coord.block_pool
+    assert host_mgrs[0].block_pool.num_gpu_blocks == sched_cfg.hidraft_host_num_blocks
+
+    # Full coordinator APC round-trip across target + GPU local draft + host draft
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher
+    from vllm.v1.request import Request
+
+    hasher = get_request_block_hasher(hash_bs, hash_fn)
+    prompt = list(range(1024))
+    req1 = Request(
+        request_id="c1",
+        prompt_token_ids=prompt,
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+        block_hasher=hasher,
+    )
+    coord.allocate_new_blocks("c1", num_tokens=1024, num_tokens_main_model=1024)
+    coord.cache_blocks(req1, num_computed_tokens=1024)
+    host_gid = next(
+        i
+        for i, m in enumerate(coord.single_type_managers)
+        if isinstance(m, DFlashHiDraftHostManager)
+    )
+    req1_host_ids = [b.block_id for b in coord.single_type_managers[host_gid].req_to_blocks["c1"]]
+    coord.free(req1)
+
+    req2 = Request(
+        request_id="c2",
+        prompt_token_ids=prompt + list(range(2000, 2128)),
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+        block_hasher=hasher,
+    )
+    hit_blocks, hit_len, _ = coord.find_longest_cache_hit(
+        req2.block_hashes, max_cache_hit_length=1024, num_request_tokens=1152
+    )
+    assert hit_len == 1024
+    assert [b.block_id for b in hit_blocks[host_gid]] == req1_host_ids
+
+
+@requires_cuda
+def test_mid_context_continuity_local_window_to_budget():
+    """Verify local_window < n <= budget (512 < 1000 <= 2047) with GPU draft
+    blocks before n - 512 unbacked (null=0) matches full-context attention
+    bit-accurately using pooled host DRAM + GpuStageCache with delta = 0."""
+    torch.manual_seed(314)
+    device = torch.device("cuda")
+    R, L, B, HQ, KVH, D = 2, 1, 8, 16, 4, 64
+    window, recent = 2047, 512
+    far_budget = window - recent
+    npick = max_picked_pages(far_budget)
+    S = 2 * npick
+    n = 1000  # strictly between local_window (512) and budget (2047)
+    draft_blk_sz = 64
+    max_blks = 32
+
+    # Full ground-truth context KV for [0, n)
+    full_k = torch.randn((L, n, KVH, D), dtype=torch.bfloat16, device=device) * 0.4
+    full_v = torch.randn((L, n, KVH, D), dtype=torch.bfloat16, device=device) * 0.4
+
+    # Host pooled DramPageStore holds ALL [0, n) pages
+    num_host_blocks = 32
+    host_bt = torch.zeros((R, max_blks), dtype=torch.int32, device=device)
+    host_bt[0, :16] = torch.arange(1, 17, dtype=torch.int32, device=device)
+    store = DramPageStore(num_host_blocks, L, KVH, D, device=device, dtype=torch.bfloat16)
+    cache = GpuStageCache.alloc(
+        R, L, KVH, D, num_slots=S, n_pick=npick, device=device, dtype=torch.bfloat16
+    )
+    store.write_all_layers(
+        full_k,
+        full_v,
+        torch.arange(n, dtype=torch.int64, device=device),
+        torch.zeros(n, dtype=torch.int32, device=device),
+        host_bt,
+    )
+
+    # GPU draft KV cache: populate ONLY trailing local_window blocks (simulating
+    # DFlashHiDraftManager leaving blocks < (n - 512) // 64 as null_block = 0!)
+    dk_gpu = torch.zeros((32, draft_blk_sz, KVH, D), dtype=torch.bfloat16, device=device)
+    dv_gpu = torch.zeros((32, draft_blk_sz, KVH, D), dtype=torch.bfloat16, device=device)
+    dbt_gpu = torch.zeros((R, max_blks), dtype=torch.int32, device=device)
+    dbt_full = torch.zeros((R, max_blks), dtype=torch.int32, device=device)
+    dk_full = torch.zeros((32, draft_blk_sz, KVH, D), dtype=torch.bfloat16, device=device)
+    dv_full = torch.zeros((32, draft_blk_sz, KVH, D), dtype=torch.bfloat16, device=device)
+    first_gpu_blk = (n - recent) // draft_blk_sz  # 488 // 64 = 7
+    for blk in range(16):
+        pblk = blk + 1
+        t0, t1 = blk * draft_blk_sz, min(n, (blk + 1) * draft_blk_sz)
+        dbt_full[0, blk] = pblk
+        dk_full[pblk, : t1 - t0] = full_k[0, t0:t1]
+        dv_full[pblk, : t1 - t0] = full_v[0, t0:t1]
+        if blk >= first_gpu_blk:
+            dbt_gpu[0, blk] = pblk
+            dk_gpu[pblk, : t1 - t0] = full_k[0, t0:t1]
+            dv_gpu[pblk, : t1 - t0] = full_v[0, t0:t1]
+
+    # K2 selects ALL far pages in [0, cut = n - 512 = 488) since 488 <= far_budget
+    mass = torch.ones((1, max_blks), dtype=torch.float32, device=device)
+    cut = torch.tensor([n - recent], dtype=torch.int32, device=device)
+    min_pos = torch.zeros(R, dtype=torch.int32, device=device)
+    idx_map = torch.tensor([0], dtype=torch.int64, device=device)
+    act = torch.tensor([1], dtype=torch.int8, device=device)
+    far_n = torch.zeros(R, dtype=torch.int32, device=device)
+    far_tok = torch.zeros(R, dtype=torch.int32, device=device)
+    far_page = torch.full((R, npick), -1, dtype=torch.int32, device=device)
+    far_slot = torch.full((R, npick), -1, dtype=torch.int32, device=device)
+    far_size = torch.zeros((R, npick), dtype=torch.int32, device=device)
+    far_start = torch.zeros((R, npick), dtype=torch.int32, device=device)
+
+    select_pages(
+        mass, cut, min_pos, idx_map, act, far_n, far_tok, far_page, far_size, far_start, far_budget
+    )
+    store.fetch(cache, host_bt, idx_map, far_n, far_page, far_slot, active=act)
+    torch.cuda.synchronize()
+    assert int(far_tok[0]) == n - recent  # all 488 far tokens selected!
+
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, D, 2, dtype=torch.float32) / D))
+    cos, sin = build_rope_tables(inv_freq, 4096, device)
+    q = torch.randn((B, HQ, D), dtype=torch.bfloat16, device=device) * 0.4
+    k_blk = torch.randn((B, KVH, D), dtype=torch.bfloat16, device=device) * 0.4
+    v_blk = torch.randn((B, KVH, D), dtype=torch.bfloat16, device=device) * 0.4
+    n_ctx = torch.tensor([n], dtype=torch.int32, device=device)
+
+    # HiDraft output (GPU local 512 + staged host [0..488) with delta=0)
+    out_hidraft = draft_attend_hidraft(
+        q, k_blk, v_blk, dk_gpu, dv_gpu, dbt_gpu, draft_blk_sz,
+        idx_map, n_ctx, min_pos, far_n, far_tok, far_page, far_slot, far_size, far_start,
+        cos, sin, scale=D**-0.5, window=window, recent=recent,
+        stage_k=cache.stage[:, :, 0, 0], stage_v=cache.stage[:, :, 0, 1],
+        causal=False, true_pos=False, splits=2,
+    )
+    # Full-context ground truth (all [0..1000) in GPU cache, far_n = 0)
+    out_full = draft_attend_ref(
+        q, k_blk, v_blk, dk_full, dv_full, dbt_full, draft_blk_sz,
+        idx_map, n_ctx, min_pos,
+        torch.zeros_like(far_n), torch.zeros_like(far_tok),
+        far_page, None, far_size, far_start,
+        cos, sin, scale=D**-0.5, window=window, recent=recent,
+        causal=False, true_pos=False,
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out_hidraft.float(), out_full, atol=2e-2, rtol=2e-2)

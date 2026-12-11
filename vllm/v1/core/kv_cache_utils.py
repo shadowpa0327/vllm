@@ -1164,10 +1164,13 @@ def get_max_concurrency_for_kv_cache_config(
             num_blocks_per_request += required
     limits = [kv_cache_config.num_blocks / num_blocks_per_request]
     if host_blocks_per_request:
-        assert kv_cache_config.hisparse_host_num_blocks is not None
-        limits.append(
-            kv_cache_config.hisparse_host_num_blocks / host_blocks_per_request
+        host_num_blocks = (
+            kv_cache_config.hisparse_host_num_blocks
+            if kv_cache_config.hisparse_host_num_blocks is not None
+            else kv_cache_config.hidraft_host_num_blocks
         )
+        assert host_num_blocks is not None
+        limits.append(host_num_blocks / host_blocks_per_request)
     return min(limits)
 
 
@@ -1180,6 +1183,10 @@ def generate_scheduler_kv_cache_config(
     )
     assert all(
         cfg.hisparse_host_num_blocks == kv_cache_configs[0].hisparse_host_num_blocks
+        for cfg in kv_cache_configs
+    )
+    assert all(
+        cfg.hidraft_host_num_blocks == kv_cache_configs[0].hidraft_host_num_blocks
         for cfg in kv_cache_configs
     )
     # Worker configs share scheduler geometry and the resolved zeroing
@@ -1213,7 +1220,10 @@ def update_kv_cache_capacity(
     vllm_config.cache_config.kv_cache_max_concurrency = max_concurrency
     max_model_len = vllm_config.model_config.max_model_len
     pools = _kv_cache_device_name(vllm_config)
-    if vllm_config.attention_config.hisparse_config is not None:
+    if (
+        vllm_config.attention_config.hisparse_config is not None
+        or kv_cache_config.hidraft_host_num_blocks is not None
+    ):
         pools += " + host"
     logger.info_once(
         "%s KV cache size: %s tokens, "

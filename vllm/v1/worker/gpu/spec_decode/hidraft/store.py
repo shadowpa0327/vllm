@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import ctypes
 import mmap
-from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 import torch
@@ -141,78 +140,65 @@ def uva_view(host: torch.Tensor, device: torch.device | str | None = None) -> to
 
 
 # ---------------------------------------------------------------------------
-# Triton kernels for UVA host write-through, LRU stage planning & PCIe gather
+# Triton kernels for pooled UVA host write-through, LRU stage planning & gather
 # ---------------------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["s_k", "s_v", "layer", "R", "P_MAX"])
-def _host_write_layer_kernel(
-    K,
-    V,
-    POS,
-    SLOT,
-    HOST,
-    s_k,
-    s_v,
-    layer,
-    R,
-    P_MAX,
-    L: tl.constexpr,
-    ROW: tl.constexpr,
-    ROW_PAD: tl.constexpr,
-):
-    """Grid `(N,)`. Scatter one layer's K/V rows into `HOST[r, pos//64, layer, 0/1, pos%64]`."""
-    i = tl.program_id(0).to(tl.int64)
-    r = tl.load(SLOT + i).to(tl.int64)
-    pos = tl.load(POS + i).to(tl.int64)
-    if (r >= 0) & (r < R) & (pos >= 0) & (pos < P_MAX * 64):
-        base = (((r * P_MAX + (pos // 64)) * L + layer) * 2 * 64 + (pos % 64)) * ROW
-        o = tl.arange(0, ROW_PAD)
-        m = o < ROW
-        tl.store(HOST + base + o, tl.load(K + i * s_k + o, mask=m), mask=m)
-        tl.store(
-            HOST + base + 64 * ROW + o,
-            tl.load(V + i * s_v + o, mask=m),
-            mask=m,
-        )
-
-
-@triton.jit(do_not_specialize=["s_kl", "s_kt", "s_vl", "s_vt", "R", "P_MAX"])
+@triton.jit(
+    do_not_specialize=[
+        "s_kl",
+        "s_kt",
+        "s_vl",
+        "s_vt",
+        "s_hbt",
+        "R",
+        "MAX_BLKS",
+        "NUM_HOST_BLKS",
+    ]
+)
 def _host_write_all_layers_kernel(
     ALL_K,
     ALL_V,
     POS,
     SLOT,
+    HOST_BT,
     HOST,
     s_kl,
     s_kt,
     s_vl,
     s_vt,
+    s_hbt,
     R,
-    P_MAX,
+    MAX_BLKS,
+    NUM_HOST_BLKS,
     L: tl.constexpr,
     ROW: tl.constexpr,
     ROW_PAD: tl.constexpr,
 ):
-    """Grid `(N, L)`. Scatter ALL `L` draft layers' K/V rows in one launch."""
+    """Grid `(N, L)`. Scatter ALL `L` draft layers' K/V rows into pooled UVA host
+    blocks `HOST[hblk, layer, 0/1, pos % 64, :]`, where `hblk = HOST_BT[r, pos // 64]`."""
     i = tl.program_id(0).to(tl.int64)
     layer = tl.program_id(1).to(tl.int64)
     r = tl.load(SLOT + i).to(tl.int64)
     pos = tl.load(POS + i).to(tl.int64)
-    if (r >= 0) & (r < R) & (pos >= 0) & (pos < P_MAX * 64):
-        base = (((r * P_MAX + (pos // 64)) * L + layer) * 2 * 64 + (pos % 64)) * ROW
-        o = tl.arange(0, ROW_PAD)
-        m = o < ROW
-        k_val = tl.load(ALL_K + layer * s_kl + i * s_kt + o, mask=m)
-        v_val = tl.load(ALL_V + layer * s_vl + i * s_vt + o, mask=m)
-        tl.store(HOST + base + o, k_val, mask=m)
-        tl.store(HOST + base + 64 * ROW + o, v_val, mask=m)
+    page = pos // 64
+    if (r >= 0) & (r < R) & (pos >= 0) & (page < MAX_BLKS):
+        hblk = tl.load(HOST_BT + r * s_hbt + page).to(tl.int64)
+        if (hblk > 0) & (hblk < NUM_HOST_BLKS):
+            base = ((hblk * L + layer) * 2 * 64 + (pos % 64)) * ROW
+            o = tl.arange(0, ROW_PAD)
+            m = o < ROW
+            k_val = tl.load(ALL_K + layer * s_kl + i * s_kt + o, mask=m)
+            v_val = tl.load(ALL_V + layer * s_vl + i * s_vt + o, mask=m)
+            tl.store(HOST + base + o, k_val, mask=m)
+            tl.store(HOST + base + 64 * ROW + o, v_val, mask=m)
 
 
-@triton.jit(do_not_specialize=["R", "P_MAX"])
+@triton.jit(do_not_specialize=["R", "MAX_BLKS", "NUM_HOST_BLKS"])
 def _plan_stage_kernel(
     IDX_MAP,
     ACT,
+    HOST_BT,
     FAR_N,
     FAR_PAGE,
     FAR_SLOT,
@@ -221,12 +207,14 @@ def _plan_stage_kernel(
     WORK,
     COUNT,
     STATS,
+    s_hbt,
     s_fp,
     s_fs,
     s_res,
     s_age,
     R,
-    P_MAX,
+    MAX_BLKS,
+    NUM_HOST_BLKS,
     CAP,
     NPK: tl.constexpr,
     NP_PAD: tl.constexpr,
@@ -234,9 +222,10 @@ def _plan_stage_kernel(
     S_PAD: tl.constexpr,
     HAS_ACT: tl.constexpr,
 ):
-    """Grid `(bs,)`. Match each active request's newly picked far pages against
-    its GPU stage `RESID[r, S]`. Hits keep their slot; misses allocate empty or
-    LRU slots and append `(host_page_id, stage_slot_id)` to `WORK`."""
+    """Grid `(bs,)`. Resolve each active request's picked logical far pages to
+    physical host block IDs `hblk = HOST_BT[r, page]` and match against GPU
+    stage `RESID[r, S]` (tagged by `hblk`). Hits keep their slot; misses
+    allocate empty or LRU slots and append `(hblk, r * S + mslot)` to `WORK`."""
     b = tl.program_id(0)
     r = tl.load(IDX_MAP + b).to(tl.int64)
     go = (r >= 0) & (r < R)
@@ -249,40 +238,53 @@ def _plan_stage_kernel(
         n = tl.load(FAR_N + r)
         pk = kin & (k < n)
         page = tl.load(FAR_PAGE + r * s_fp + k, mask=pk, other=-2)
+        pg_ok = pk & (page >= 0) & (page < MAX_BLKS)
+        hblk = tl.load(
+            HOST_BT + r * s_hbt + tl.where(pg_ok, page, 0),
+            mask=pg_ok,
+            other=0,
+        ).to(tl.int32)
+        valid_h = pg_ok & (hblk > 0) & (hblk < NUM_HOST_BLKS)
         sin = s < S
         res = tl.load(RESID + r * s_res + s, mask=sin, other=-1)
         age = tl.load(AGE + r * s_age + s, mask=sin, other=0)
         match = (
-            (page[:, None] == res[None, :])
-            & pk[:, None]
+            (hblk[:, None] == res[None, :])
+            & valid_h[:, None]
             & sin[None, :]
-            & (res[None, :] >= 0)
+            & (res[None, :] > 0)
         )
         hit_slot = tl.max(tl.where(match, s[None, :], -1), axis=1)
         hit = hit_slot >= 0
         used = tl.max(match.to(tl.int32), axis=0)
         free = sin & (used == 0)
-        key = tl.where(res < 0, -1, age).to(tl.int64) * S_PAD + s
-        frank = tl.sum(((key[None, :] < key[:, None]) & free[None, :]).to(tl.int32), axis=1)
-        miss = pk & (hit_slot < 0)
+        key = tl.where(res <= 0, -1, age).to(tl.int64) * S_PAD + s
+        frank = tl.sum(
+            ((key[None, :] < key[:, None]) & free[None, :]).to(tl.int32), axis=1
+        )
+        miss = valid_h & (hit_slot < 0)
         mi = miss.to(tl.int32)
         mrank = tl.cumsum(mi, axis=0) - mi
         take = (frank[None, :] == mrank[:, None]) & free[None, :] & miss[:, None]
         mslot = tl.max(tl.where(take, s[None, :], -1), axis=1)
         slot = tl.where(hit, hit_slot, tl.where(miss, mslot, -1))
         tl.store(FAR_SLOT + r * s_fs + k, slot, mask=kin)
-        tl.store(RESID + r * s_res + mslot, page, mask=miss & (mslot >= 0))
+        tl.store(RESID + r * s_res + mslot, hblk, mask=miss & (mslot >= 0))
         stamp = tl.max(tl.where(sin, age, 0), axis=0) + 1
         tl.store(
             AGE + r * s_age + slot,
             tl.full([NP_PAD], 0, tl.int32) + stamp,
             mask=slot >= 0,
         )
-        fetch = miss & (mslot >= 0) & (page >= 0) & (page < P_MAX)
+        fetch = miss & (mslot >= 0)
         fi = fetch.to(tl.int32)
-        w = tl.atomic_add(COUNT, tl.sum(fi, axis=0), sem="relaxed") + tl.cumsum(fi, axis=0) - fi
+        w = (
+            tl.atomic_add(COUNT, tl.sum(fi, axis=0), sem="relaxed")
+            + tl.cumsum(fi, axis=0)
+            - fi
+        )
         wm = fetch & (w < CAP)
-        tl.store(WORK + 2 * w, r * P_MAX + page, mask=wm)
+        tl.store(WORK + 2 * w, hblk.to(tl.int64), mask=wm)
         tl.store(WORK + 2 * w + 1, r * S + mslot, mask=wm)
         tl.atomic_add(STATS + 0, tl.sum(fetch.to(tl.int64), axis=0), sem="relaxed")
         tl.atomic_add(STATS + 1, tl.sum(hit.to(tl.int64), axis=0), sem="relaxed")
@@ -338,60 +340,21 @@ def _gather_pages_kernel(
 
 
 # ---------------------------------------------------------------------------
-# High-level PageStore & GpuStageCache abstractions
+# High-level DramPageStore & GpuStageCache
 # ---------------------------------------------------------------------------
 
 
-class PageStore(ABC):
-    """Abstract backing store for full-history drafter KV pages."""
+class DramPageStore:
+    """Pooled pinned host-DRAM drafter KV page store accessed via UVA.
 
-    @abstractmethod
-    def write_layer(
-        self,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        positions: torch.Tensor,
-        req_slots: torch.Tensor,
-        layer_idx: int,
-    ) -> None: ...
-
-    @abstractmethod
-    def write_all_layers(
-        self,
-        all_k: torch.Tensor,
-        all_v: torch.Tensor,
-        positions: torch.Tensor,
-        req_slots: torch.Tensor,
-    ) -> None: ...
-
-    @abstractmethod
-    def fetch(
-        self,
-        stage_cache: GpuStageCache,
-        idx_mapping: torch.Tensor,
-        far_n: torch.Tensor,
-        far_page: torch.Tensor,
-        far_slot: torch.Tensor,
-        active: torch.Tensor | None = None,
-    ) -> None: ...
-
-    def reset_slot(self, req_idx: int) -> None:
-        return
-
-    @abstractmethod
-    def describe(self) -> str: ...
-
-    def close(self) -> None:
-        return
-
-
-class DramPageStore(PageStore):
-    """Pinned host DRAM drafter KV page store accessed via UVA."""
+    Backed by vLLM's `DFlashHiDraftHostManager` block pool: block `0` is the
+    null block, and blocks `1 .. num_host_blocks - 1` hold 64-token pages
+    indexed via `host_block_table[req_slot, page_idx]`.
+    """
 
     def __init__(
         self,
-        max_num_reqs: int,
-        max_pages: int,
+        num_host_blocks: int,
         num_layers: int,
         num_kv_heads: int,
         head_dim: int,
@@ -400,56 +363,23 @@ class DramPageStore(PageStore):
         gather_programs: int = GATHER_PROGRAMS_DEFAULT,
         stream_evict: bool = True,
     ) -> None:
-        self.R = max_num_reqs
-        self.P_MAX = max_pages
+        self.num_host_blocks = int(num_host_blocks)
         self.L = num_layers
         self.KVH = num_kv_heads
         self.D = head_dim
         self.dtype = dtype
         self.gather_programs = gather_programs
         self.stream_evict = stream_evict
-        shape = (max_num_reqs, max_pages, num_layers, 2, PAGE_SIZE, num_kv_heads, head_dim)
+        shape = (
+            self.num_host_blocks,
+            num_layers,
+            2,
+            PAGE_SIZE,
+            num_kv_heads,
+            head_dim,
+        )
         self.host = alloc_pinned_host(shape, dtype=dtype)
         self.host_dev = uva_view(self.host, device)
-
-    def write_layer(
-        self,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        positions: torch.Tensor,
-        req_slots: torch.Tensor,
-        layer_idx: int,
-    ) -> None:
-        n = int(k.shape[0])
-        if n == 0:
-            return
-        row = self.KVH * self.D
-        k2 = k.reshape(n, row)
-        v2 = v.reshape(n, row)
-        if k2.dtype != self.dtype:
-            k2 = k2.to(self.dtype)
-        if v2.dtype != self.dtype:
-            v2 = v2.to(self.dtype)
-        if k2.stride(1) != 1:
-            k2 = k2.contiguous()
-        if v2.stride(1) != 1:
-            v2 = v2.contiguous()
-        _host_write_layer_kernel[(n,)](
-            k2,
-            v2,
-            positions,
-            req_slots,
-            self.host_dev,
-            k2.stride(0),
-            v2.stride(0),
-            layer_idx,
-            self.R,
-            self.P_MAX,
-            L=self.L,
-            ROW=row,
-            ROW_PAD=triton.next_power_of_2(row),
-            num_warps=4,
-        )
 
     def write_all_layers(
         self,
@@ -457,8 +387,9 @@ class DramPageStore(PageStore):
         all_v: torch.Tensor,
         positions: torch.Tensor,
         req_slots: torch.Tensor,
+        host_block_table: torch.Tensor,
     ) -> None:
-        """Scatter `[L, N, KVH, D]` context K/V into host DRAM in one launch."""
+        """Scatter `[L, N, KVH, D]` context K/V into pooled host blocks."""
         num_layers, n = int(all_k.shape[0]), int(all_k.shape[1])
         if n == 0:
             return
@@ -474,18 +405,22 @@ class DramPageStore(PageStore):
             k3 = k3.contiguous()
         if v3.stride(2) != 1:
             v3 = v3.contiguous()
+        max_reqs, max_blks = host_block_table.shape
         _host_write_all_layers_kernel[(n, num_layers)](
             k3,
             v3,
             positions,
             req_slots,
+            host_block_table,
             self.host_dev,
             k3.stride(0),
             k3.stride(1),
             v3.stride(0),
             v3.stride(1),
-            self.R,
-            self.P_MAX,
+            host_block_table.stride(0),
+            max_reqs,
+            max_blks,
+            self.num_host_blocks,
             L=self.L,
             ROW=row,
             ROW_PAD=triton.next_power_of_2(row),
@@ -495,6 +430,7 @@ class DramPageStore(PageStore):
     def fetch(
         self,
         stage_cache: GpuStageCache,
+        host_block_table: torch.Tensor,
         idx_mapping: torch.Tensor,
         far_n: torch.Tensor,
         far_page: torch.Tensor,
@@ -503,6 +439,7 @@ class DramPageStore(PageStore):
     ) -> None:
         stage_cache.plan_and_gather(
             self.host_dev,
+            host_block_table,
             idx_mapping,
             far_n,
             far_page,
@@ -518,8 +455,8 @@ class DramPageStore(PageStore):
 
     def describe(self) -> str:
         return (
-            f"dram {self.nbytes / (1 << 30):.2f} GiB pinned "
-            f"(R={self.R}, P_max={self.P_MAX}, L={self.L})"
+            f"dram {self.nbytes / (1 << 30):.2f} GiB pinned pooled "
+            f"(blocks={self.num_host_blocks}, L={self.L})"
         )
 
 
@@ -577,6 +514,7 @@ class GpuStageCache:
     def plan_and_gather(
         self,
         host_dev: torch.Tensor,
+        host_block_table: torch.Tensor,
         idx_mapping: torch.Tensor,
         far_n: torch.Tensor,
         far_page: torch.Tensor,
@@ -592,7 +530,8 @@ class GpuStageCache:
         bs = int(idx_mapping.shape[0])
         if bs == 0:
             return
-        R, P_MAX = host_dev.shape[:2]
+        num_host_blocks = int(host_dev.shape[0])
+        R, max_blks = host_block_table.shape
         S = self.stage.shape[1]
         npk = far_page.shape[1]
         page_bytes = self.stage[0, 0].numel() * self.stage.element_size()
@@ -609,6 +548,7 @@ class GpuStageCache:
         _plan_stage_kernel[(bs,)](
             idx_mapping,
             active if has_act else idx_mapping,
+            host_block_table,
             far_n,
             far_page,
             far_slot,
@@ -617,12 +557,14 @@ class GpuStageCache:
             self.work,
             self.count,
             self.stats,
+            host_block_table.stride(0),
             far_page.stride(0),
             far_slot.stride(0),
             self.resid.stride(0),
             self.age.stride(0),
             R,
-            P_MAX,
+            max_blks,
+            num_host_blocks,
             self.work.shape[0],
             NPK=npk,
             NP_PAD=triton.next_power_of_2(npk),
