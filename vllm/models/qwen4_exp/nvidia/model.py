@@ -38,6 +38,7 @@ from vllm.model_executor.models.interfaces import (
     MambaStateShapes,
     MixtureOfExperts,
     MultiModalEmbeddings,
+    SupportsEagle3,
     SupportsHCSP,
     SupportsLoRA,
     SupportsMRoPE,
@@ -588,6 +589,7 @@ class Qwen4ExpModel(nn.Module):
             )
         else:
             self._mtp_hidden_buffer = None
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
 
     def process_weights_after_loading(self) -> None:
         buffers = (self.topk_indices_buffer, self._mtp_hidden_buffer)
@@ -602,6 +604,13 @@ class Qwen4ExpModel(nn.Module):
                 torch.utils.swap_tensors(
                     buffer, torch.empty_like(buffer, device=device)
                 )
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.model.aux_hidden_state_layers = layers
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        num_layers = len(self.model.layers)
+        return (2, num_layers // 2, num_layers - 3)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -658,6 +667,7 @@ class Qwen4ExpModel(nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
 
         full_num_tokens = positions.shape[-1]
+        aux_hidden_states: list[torch.Tensor] = []
         block_output = None
         injection = None
         last_layer = None
@@ -671,6 +681,22 @@ class Qwen4ExpModel(nn.Module):
         for layer_idx, layer in islice(
             enumerate(self.layers), self.start_layer, self.end_layer
         ):
+            if layer_idx in self.aux_hidden_state_layers:
+                # Capture the completed output of layer `layer_idx - 1` averaged
+                # over the `hc_count` hyper-connection streams (the feature
+                # DFlash2 drafters for Qwen4Exp are trained on).
+                if block_output is not None and last_layer is not None:
+                    hidden_states = last_layer.mlp_hyper_connection.combine(
+                        hidden_states, block_output, injection
+                    )
+                    block_output = None
+                    injection = None
+                aux = hidden_states.unflatten(
+                    -1, (self.config.hc_count, self.config.hidden_size)
+                ).mean(dim=-2)
+                if self.use_hc_sequence_parallel:
+                    aux = sp_all_gather(aux)[:full_num_tokens]
+                aux_hidden_states.append(aux)
             last_layer = layer
             if layer_idx + 1 < self.end_layer:
                 self._start_layer_ple_prefetch(
@@ -754,6 +780,8 @@ class Qwen4ExpModel(nn.Module):
             # this tensor is needed by the final mixer regardless).
             num_tokens = multi_hidden.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+        if len(aux_hidden_states) > 0:
+            return sample_hidden_states, aux_hidden_states
         return sample_hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -803,6 +831,7 @@ class Qwen4ExpModel(nn.Module):
 class Qwen4ExpForCausalLM(
     nn.Module,
     HasInnerState,
+    SupportsEagle3,
     SupportsHCSP,
     SupportsLoRA,
     SupportsMRoPE,
@@ -892,6 +921,13 @@ class Qwen4ExpForCausalLM(
             inputs_embeds,
             **kwargs,
         )
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.model.aux_hidden_state_layers = layers
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        num_layers = len(self.model.layers)
+        return (2, num_layers // 2, num_layers - 3)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -1209,6 +1245,12 @@ class Qwen4ExpForConditionalGeneration(
         if deepstack_input_embeds is not None:
             self._set_deepstack_input_embeds(deepstack_input_embeds)
         return inputs_embeds
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.language_model.set_aux_hidden_state_layers(layers)
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return self.language_model.get_eagle3_aux_hidden_state_layers()
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         return self.language_model.get_mtp_target_hidden_states()

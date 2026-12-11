@@ -867,6 +867,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
+        # Optional HiDraft runtime hooks (attached post-init when HiDraft is active).
+        self.hidraft_scoring_hook: Any = None
+        self.hidraft_join_hook: Any = None
         set_default_quant_scales(self, register_buffer=True)
 
         index_group = build_qsa_hisparse_index_group(
@@ -1119,6 +1122,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             block_indices=selected,
             positions=selected_positions,
         )
+        scoring_hook = getattr(self, "hidraft_scoring_hook", None)
+        if scoring_hook is not None:
+            scoring_hook(self, query, main_metadata)
+        join_hook = getattr(self, "hidraft_join_hook", None)
+        if join_hook is not None:
+            join_hook()
 
     def forward(
         self,

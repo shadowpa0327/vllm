@@ -320,6 +320,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Speculative decoding.
         self.speculator = None
+        self.hidraft_runtime: Any = None
         self.use_aux_hidden_state_outputs = False
         if self.speculative_config is not None:
             if self.is_last_pp_rank:
@@ -869,6 +870,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 ),
                 allocate=allocate_fn,
             )
+        if not is_profiling and self.speculator is not None:
+            from vllm.v1.worker.gpu.spec_decode.hidraft import (
+                maybe_create_hidraft_runtime,
+            )
+
+            self.hidraft_runtime = maybe_create_hidraft_runtime(
+                self.vllm_config,
+                self.speculator,
+                self.kv_cache_config,
+                self.block_tables,
+                self.device,
+                input_buffers=self.input_buffers,
+            )
+            if self.hidraft_runtime is not None and isinstance(
+                self.speculator, DraftModelSpeculator
+            ):
+                self.speculator.hidraft_runtime = self.hidraft_runtime
         self.kv_caches = [
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
@@ -1275,6 +1293,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_idx = self.req_states.remove_request(req_id)
         if req_idx is None:
             return False
+        if self.hidraft_runtime is not None:
+            self.hidraft_runtime.on_remove_request(req_idx)
         if self.pooling_runner is not None:
             self.pooling_runner.remove_request(req_idx)
         if self.pp_handler is not None:
@@ -1338,6 +1358,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.adaptive_verification.add_request(req_index)
             if self.speculator is not None:
                 self.speculator.add_request(req_index, new_req_data)
+            if self.hidraft_runtime is not None:
+                self.hidraft_runtime.on_add_request(
+                    req_index, new_req_data.num_computed_tokens
+                )
 
             if self.pooling_runner is not None:
                 assert new_req_data.pooling_params is not None
@@ -2191,6 +2215,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
         self.step_timing.forward_start()
+        if self.hidraft_runtime is not None:
+            self.hidraft_runtime.on_target_forward_start(
+                input_batch, dummy_run=dummy_run
+            )
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
@@ -2243,6 +2271,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
+        if self.hidraft_runtime is not None:
+            self.hidraft_runtime.on_target_forward_end()
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -2616,6 +2646,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # models; the model objects can outlive this runner.
         # Their compiled modules' bytecode hooks would keep them alive: by the
         # time LLMEngine's finalizer runs, the top-level model may be gone.
+        hidraft_rt = getattr(self, "hidraft_runtime", None)
+        if hidraft_rt is not None:
+            hidraft_rt.shutdown()
+            self.hidraft_runtime = None
         speculator = getattr(self, "speculator", None)
         if speculator is not None:
             speculator.shutdown()

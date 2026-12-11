@@ -780,6 +780,9 @@ class DFlashQwen3Model(nn.Module):
         context_states: torch.Tensor,
         context_positions: torch.Tensor,
         context_slot_mapping: torch.Tensor | list[torch.Tensor | None] | None = None,
+        *,
+        hidraft_runtime: object | None = None,
+        context_start_offset: int = 0,
     ) -> None:
         """Precompute K/V for context states write them into each layer's KV cache.
 
@@ -812,6 +815,13 @@ class DFlashQwen3Model(nn.Module):
 
         # --- Per-layer cache insert ---
         all_k_final = all_k_normed.view(L, num_ctx, nkv, hd)
+        if hidraft_runtime is not None:
+            hidraft_runtime.on_dflash_context_kv(  # type: ignore[attr-defined]
+                all_k_final,
+                all_v,
+                context_positions,
+                start_offset=context_start_offset,
+            )
         per_layer = isinstance(context_slot_mapping, (list, tuple))
         for i in range(L):
             slot_mapping = (
@@ -966,10 +976,17 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         context_states: torch.Tensor,
         context_positions: torch.Tensor,
         context_slot_mapping: torch.Tensor | list[torch.Tensor | None] | None = None,
+        *,
+        hidraft_runtime: object | None = None,
+        context_start_offset: int = 0,
     ) -> None:
         """Precompute projected + RoPE'd K/V and write to cache."""
         self.model.precompute_and_store_context_kv(
-            context_states, context_positions, context_slot_mapping
+            context_states,
+            context_positions,
+            context_slot_mapping,
+            hidraft_runtime=hidraft_runtime,
+            context_start_offset=context_start_offset,
         )
 
     def context_kv_modules(self) -> list[nn.Module]:

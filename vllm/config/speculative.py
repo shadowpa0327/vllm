@@ -439,6 +439,55 @@ _DRAFT_VLLM_CONFIG_OVERRIDES = (
 
 
 @config
+class HiDraftConfig:
+    """Configuration for HiDraft hierarchical drafter KV and target-guided
+    far-context page selection."""
+
+    enabled: bool = True
+    """Enable HiDraft target-guided page selection and hierarchical drafter KV."""
+    context_budget: int = Field(default=0, ge=0)
+    """Total drafter read budget in tokens (0 = auto: sliding_window - 1 or 2047)."""
+    local_window: int = Field(default=512, ge=64)
+    """Number of newest tokens read locally in place."""
+    page_size: int = Field(default=64, ge=64)
+    """Logical page size in tokens (currently fixed at 64)."""
+    num_queries: int = Field(default=8, ge=1)
+    """Number of newest committed target queries used to score far pages."""
+    scoring_layer: int = -1
+    """Target full-attention layer index used for scoring (-1 = auto middle layer)."""
+    host_offload: bool = True
+    """Keep unselected drafter KV pages in pinned host DRAM (UVA) behind a bounded
+    GPU stage cache; False reads far pages directly from GPU KV cache."""
+    async_overlap: bool = True
+    """Overlap target middle-layer page scoring and host-DRAM page fetches on a
+    dedicated side CUDA stream while remaining target layers execute."""
+    gpu_stage_slots: int = Field(default=0, ge=0)
+    """GPU stage slots per request (0 = auto 4 * ceil(far_budget / page_size))."""
+    refresh_interval: int = Field(default=1, ge=1)
+    """Re-score far pages every k-th verify step per request (1 = every step)."""
+    tp_pick_scope: Literal["all", "rank"] = "all"
+    """How TP ranks combine page scores: 'all' reduces across ranks; 'rank' is local."""
+    reposition: bool = True
+    """Re-position selected far pages contiguously before the local window via
+    constant-delta Re-RoPE (set False for absolute-RoPE MTP heads)."""
+    gather_programs: int = Field(default=16, ge=1)
+    """Persistent SM grid size for UVA host-to-GPU gather during overlap."""
+    enable_timing: bool = False
+    """Record device-side %globaltimer timestamps for overlap diagnostics."""
+
+    def __post_init__(self) -> None:
+        if self.page_size != 64:
+            raise ValueError(
+                f"HiDraft currently requires page_size=64, got {self.page_size}."
+            )
+        if self.context_budget > 0 and self.local_window >= self.context_budget:
+            raise ValueError(
+                f"HiDraft local_window ({self.local_window}) must be < "
+                f"context_budget ({self.context_budget})."
+            )
+
+
+@config
 class SpeculativeConfig:
     """Configuration for speculative decoding."""
 
@@ -733,6 +782,10 @@ class SpeculativeConfig:
     fly_entropy_top_k: int = Field(default=3, ge=1)
     """Number of largest target probabilities used by FLy's entropy gate."""
 
+    hidraft_config: HiDraftConfig | None = None
+    """Configuration for HiDraft hierarchical drafter KV and target-guided
+    far-context page selection."""
+
     def compile_factors(self) -> CompileFactors:
         """WARNING: Whenever a new field is added to this config, add it to
         `ignored_factors` if it does not affect the computation graph.
@@ -779,6 +832,7 @@ class SpeculativeConfig:
             "fly_window_size",
             "fly_entropy_threshold",
             "fly_entropy_top_k",
+            "hidraft_config",
         }
         factors = get_compile_factors(self, ignored_factors)
         # Eagle3 and extract_hidden_states affect the computation graph because

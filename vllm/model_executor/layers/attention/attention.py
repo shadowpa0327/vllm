@@ -510,6 +510,10 @@ class Attention(nn.Module, AttentionLayerBase):
         # by bind_kv_cache
         # this variable will not be accessed if use_direct_call is True
         self.kv_cache = torch.tensor([])
+        # Optional HiDraft runtime hooks (attached post-init when HiDraft is active).
+        self.hidraft_scoring_hook: Any = None
+        self.hidraft_join_hook: Any = None
+        self.hidraft_draft_hook: Any = None
 
         # Initialize KV cache quantization attributes
         _init_kv_cache_quant(self, quant_config, prefix)
@@ -561,7 +565,7 @@ class Attention(nn.Module, AttentionLayerBase):
         if output_dtype is None:
             output_dtype = query.dtype
         unquantized_query = None
-        if self.query_quant is not None:
+        if self.query_quant is not None and self.hidraft_draft_hook is None:
             # quantizing with a simple torch operation enables
             # torch.compile to fuse this into previous ops
             # which reduces overheads during decoding.
@@ -894,6 +898,12 @@ def unified_attention_with_output(
     layer_name = _resolve_layer_name(layer_name)
     attn_metadata, self, kv_cache, _ = get_attention_context(layer_name)
 
+    draft_hook = getattr(self, "hidraft_draft_hook", None)
+    if draft_hook is not None and draft_hook(
+        self, query, key, value, output, attn_metadata
+    ):
+        return
+
     self.impl.forward(
         self,
         query,
@@ -910,6 +920,14 @@ def unified_attention_with_output(
             else {}
         ),
     )
+
+    scoring_hook = getattr(self, "hidraft_scoring_hook", None)
+    if scoring_hook is not None:
+        scoring_hook(self, query, attn_metadata)
+
+    join_hook = getattr(self, "hidraft_join_hook", None)
+    if join_hook is not None:
+        join_hook()
 
 
 direct_register_custom_op(
